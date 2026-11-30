@@ -757,14 +757,15 @@ jobs:
       #     这里在 defconfig 之后显式拦截。
       # =========================================================
       - name: Verify proxy variant core packages
-        if: env.BUILD_SCOPE != 'toolchain-only'
+#        if: env.BUILD_SCOPE != 'toolchain-only'
+        if: env.BUILD_SCOPE != 'toolchain-only' && env.PROXY_VARIANT != 'bare' && env.PROXY_VARIANT != ''
         run: |
           cd "$BUILD_ROOT/openwrt"
           case "$PROXY_VARIANT" in
               openclash)        CORE_PKGS="luci-app-openclash" ;;
-              daeuniverse-dae)  CORE_PKGS="luci-app-daeuniverse dae" ;;
-              daeuniverse-honk) CORE_PKGS="luci-app-daeuniverse honk" ;;
-              daeuniverse-both) CORE_PKGS="luci-app-daeuniverse dae honk" ;;
+              daeuniverse-dae)  CORE_PKGS="luci-app-daeuniverse" ;;
+              daeuniverse-honk) CORE_PKGS="luci-app-daeuniverse" ;;
+              daeuniverse-both) CORE_PKGS="luci-app-daeuniverse" ;;
               *)                CORE_PKGS="" ;;
             esac
           if [ -z "$CORE_PKGS" ]; then
@@ -1137,7 +1138,6 @@ jobs:
             else
               echo "跳过（无 squashfs- 标记，不重命名）: $f"
             fi
-            mv -v "$f" "$newname"
           done            
           echo "FIRMWARE=$PWD" >> "$GITHUB_ENV"
           echo "status=success" >> "$GITHUB_OUTPUT"

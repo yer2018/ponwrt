@@ -14,20 +14,20 @@ set -Eeuo pipefail
 IFS=$'\n\t'
 
 readonly SCRIPT_START=$(date +%s)
-readonly PKG_DIR="$(pwd)/package/custom"     # 绝对路径，中途 cd 不失效
+readonly PKG_DIR="$(pwd)/package/custom"        # 绝对路径，中途 cd 不失效
 readonly PKGINFO="tmp/.packageinfo"
 
 # ---------------------------------------------------------
 # 插件开关（显式声明每一个，避免未定义变量）
 # ---------------------------------------------------------
-readonly ADD_AIROHA_NPU=true      # luci-app-airoha-npu（Airoha SoC 状态页）
-readonly ADD_PASSWALL=false       # luci-app-passwall（含依赖源）
-readonly ADD_OPENCLASH=false      # luci-app-openclash ⚠ 依赖 Ruby/Rust，编译极慢
-readonly ADD_MOSDNS=false         # luci-app-mosdns + v2ray-geodata
-readonly ADD_LUCKY=false          # luci-app-lucky（DDNS + socat）
-readonly ADD_TAILSCALE=false      # luci-app-tailscale
-readonly ADD_OPENLIST=false       # luci-app-openlist2（alist/openlist 挂载）
-readonly ADD_SMARTDNS=false       # luci-app-smartdns
+readonly ADD_AIROHA_NPU=true        # luci-app-airoha-npu（Airoha SoC 状态页）
+readonly ADD_PASSWALL=false         # luci-app-passwall（含依赖源）
+readonly ADD_OPENCLASH=false        # luci-app-openclash ⚠ 依赖 Ruby/Rust，编译极慢
+readonly ADD_MOSDNS=false           # luci-app-mosdns + v2ray-geodata
+readonly ADD_LUCKY=false            # luci-app-lucky（DDNS + socat）
+readonly ADD_TAILSCALE=false        # luci-app-tailscale
+readonly ADD_OPENLIST=false         # luci-app-openlist2（alist/openlist 挂载）
+readonly ADD_SMARTDNS=false         # luci-app-smartdns
 
 # ---------------------------------------------------------
 # 插件清单——"开关 + 仓库 + 目录 + 分支"集中在这里
@@ -78,7 +78,6 @@ clone() {
 
   local log_file
   log_file="$(mktemp /tmp/clone-XXXXXX.log)"
-
   local args=(git clone --progress $filter)
   [ -n "$br" ] && args+=(-b "$br")
   args+=("$url" "$dir")
@@ -96,7 +95,6 @@ clone() {
   if [ ! -f "$dir/Makefile" ]; then
     log "  ⚠ $dir 无根 Makefile，视为源仓库/子包容器"
   fi
-
   local commit
   commit=$(git -C "$dir" rev-parse --short HEAD 2>/dev/null || echo "unknown")
   log "  ✅ $(basename "$dir") @ ${commit}"
@@ -105,7 +103,6 @@ clone() {
 # ================================================================
 # 主流程
 # ================================================================
-
 group "拉取可选插件 (diy-part1.sh)"
 mkdir -p "$PKG_DIR"
 endgroup
@@ -136,8 +133,7 @@ fi
 (( ${#FAILED_PKGS[@]} == 0 )) || die "以下插件克隆失败: ${FAILED_PKGS[*]}"
 
 group "清理重复嵌套目录"
-# 个别仓库（如 rchen14b/luci-app-airoha-npu）会在根目录 + 同名子目录里各放一份，
-# 会把扫描打断。扫 <pkg>/Makefile，检查是否同时存在 <pkg>/<pkg>/Makefile。
+# 个别仓库会在根目录 + 同名子目录里各放一份，会把扫描打断。
 while IFS= read -r mkfile; do
   pkg_dir="$(dirname "$mkfile")"
   pkg_name="$(basename "$pkg_dir")"
@@ -148,6 +144,98 @@ while IFS= read -r mkfile; do
   fi
 done < <(find "$PKG_DIR" -mindepth 2 -maxdepth 2 -type f -name Makefile)
 endgroup
+
+# ================================================================
+# 覆盖 feeds/luci 中的 dae / honk，集成 luci-app-daeuniverse
+# ⚠ 必须放在「重建包索引」之前，否则 prepare-tmpinfo 扫不到，
+#    defconfig 会把 .config 里的 =y 静默剔除
+#
+# QiuSimons 仓库结构（容器无根 Makefile，子包带 Makefile）：
+#   dae/  honk/  luci-app-daeuniverse/
+# 注意子包 luci-app-daeuniverse 与仓库同名，因此容器必须用
+# 临时目录名 clone，子包搬完后删容器，避免"mv 目录进自身"冲突。
+# ================================================================
+group "集成 luci-app-daeuniverse（覆盖 feeds 中的 dae / honk）"
+rm -rf feeds/luci/applications/luci-app-dae
+rm -rf feeds/luci/applications/luci-app-honk
+
+SRC="$PKG_DIR/.daeuniverse-src"
+rm -rf "$SRC"
+clone https://github.com/QiuSimons/luci-app-daeuniverse.git "$SRC" "" --depth=1
+
+# ------------------------------------------------------------------
+# buildroot 只扫 package/<feed>/<pkg>/Makefile 三层深度，
+# 所有带 Makefile 的一级子包提升到 package/custom 顶层（目录名=包名）
+# ------------------------------------------------------------------
+promoted=0
+PROMOTED_NAMES=()
+for sub in "$SRC"/*/; do
+  sub="${sub%/}"
+  name="$(basename "$sub")"
+  case "$name" in .*) continue ;; esac          # 跳过隐藏目录
+  [ -f "$sub/Makefile" ] || continue
+  rm -rf "$PKG_DIR/$name"
+  mv "$sub" "$PKG_DIR/$name"
+  log "  ⇪ 提升子包: $name"
+  PROMOTED_NAMES+=("$name")
+  promoted=$((promoted + 1))
+done
+
+(( promoted > 0 )) || die "daeuniverse 仓库未找到任何带 Makefile 的子包，仓库结构可能已变"
+
+rm -rf "$SRC"
+log "  ✅ 子包提升完成: ${PROMOTED_NAMES[*]}（临时容器已清理）"
+endgroup
+
+# ------------------------------------------------------------------
+# 预放 honk-core.bin：Makefile 检测到已有产物会直接复用，
+# 跳过 zig/bpf-linker/cargo 工具链校验和源码编译
+# ------------------------------------------------------------------
+HONK_DIR="$PKG_DIR/honk"
+HONK_OUT="$HONK_DIR/files/honk-core.bin"
+if [ -s "$HONK_OUT" ]; then
+  log "  ↷ honk-core.bin 已存在，跳过预放"
+else
+  group "预放 honk-core.bin（免 zig 工具链）"
+  curl -fsSL --retry 3 -o /tmp/honk-core.tar.gz \
+    "https://github.com/daeuniverse/honk/releases/download/v0.1.0-beta.2/honk-core-v0.1.0-beta.2-aarch64-unknown-linux-musl-stock-native-api.tar.gz"
+  echo "bef60542db1d29fa87ad3b5300d0960a1bd173b7ba1121b423b27985a202eb2c  /tmp/honk-core.tar.gz" | sha256sum -c -
+  rm -rf /tmp/honkpkg && mkdir -p /tmp/honkpkg
+  tar -xzf /tmp/honk-core.tar.gz -C /tmp/honkpkg
+  core="$(find /tmp/honkpkg -type f -name honk-core -print -quit)"
+  [ -n "$core" ] || die "tarball 内未找到 honk-core，release 结构可能已变"
+  mkdir -p "$HONK_DIR/files"
+  cp "$core" "$HONK_OUT"
+  log "  ✅ 已预放 honk-core.bin ($(du -h "$HONK_OUT" | cut -f1))"
+  endgroup
+fi
+
+# ------------------------------------------------------------------
+# PKG_HASH 大写 SKIP 占位改为小写 skip（scripts/download.pl 只识别小写）。
+# 大写 SKIP 会触发 "Cannot find appropriate hash command ..."。
+# 只匹配纯占位行，不会误伤真实哈希。
+# ------------------------------------------------------------------
+if [ -d "$PKG_DIR/luci-app-daeuniverse" ] || [ -d "$PKG_DIR/honk" ] || [ -d "$PKG_DIR/dae" ]; then
+  group "修正 daeuniverse 家族 Makefile 哈希占位"
+  hash_patched=0
+  for dir in "$PKG_DIR/luci-app-daeuniverse" "$PKG_DIR/honk" "$PKG_DIR/dae"; do
+    [ -d "$dir" ] || continue
+    while IFS= read -r -d '' mkfile; do
+      if grep -qE '^[[:space:]]*PKG_(HASH|MIRROR_HASH)[[:space:]]*:?=[[:space:]]*SKIP[[:space:]]*$' "$mkfile"; then
+        sed -i -E 's/^([[:space:]]*PKG_(HASH|MIRROR_HASH)[[:space:]]*:?=[[:space:]]*)SKIP[[:space:]]*$/\1skip/' "$mkfile"
+        log "  ✏ 修正 $(basename "$(dirname "$mkfile")")/Makefile：PKG_*HASH SKIP → skip"
+        hash_patched=$((hash_patched + 1))
+      fi
+    done < <(find "$dir" -type f -name Makefile -print0)
+  done
+  log "  ✅ Makefile 哈希占位修正: ${hash_patched} 处"
+  endgroup
+fi
+
+# OpenClash update to latest version
+rm -rf feeds/luci/applications/luci-app-openclash
+git clone --depth=1 -b dev https://github.com/vernesong/OpenClash.git \
+          feeds/luci/applications/luci-app-openclash
 
 group "重建包索引"
 # 必须连 stamp 一起删：prepare-tmpinfo 有 scan_unchanged 优化，
@@ -179,10 +267,8 @@ done
 endgroup
 
 group "必装插件硬校验"
-# config 里已写 =y 的包都必须出现在这里，否则 defconfig 会静默剔除
-CRITICAL_PKGS=(luci-app-airoha-npu)
-# 若以后新增必装包，在这里追加，例如：
-# CRITICAL_PKGS+=(luci-app-passwall luci-app-mosdns)
+# config 里已写 =y 的包都必须出现在索引里，否则 defconfig 会静默剔除
+CRITICAL_PKGS=(luci-app-airoha-npu luci-app-daeuniverse)
 
 [ -f feeds/luci/luci.mk ] || die "feeds/luci/luci.mk 缺失，LuCI app 无法解析"
 
@@ -190,7 +276,6 @@ HARD_MISS=()
 for r in "${CRITICAL_PKGS[@]}"; do
   grep -qx "Package: $r" "$PKGINFO" || HARD_MISS+=("$r")
 done
-
 if (( ${#HARD_MISS[@]} > 0 )); then
   for m in "${HARD_MISS[@]}"; do
     echo "::error::必装插件 $m 未进索引，defconfig 会静默剔除 =y"
@@ -198,82 +283,21 @@ if (( ${#HARD_MISS[@]} > 0 )); then
   exit 1
 fi
 log "  ✅ 必装插件全部就绪: ${CRITICAL_PKGS[*]}"
-endgroup
 
-# ================================================================
-# 覆盖 feeds/luci 中的 dae / honk，集成 luci-app-daeuniverse
-# ================================================================
-group "集成 luci-app-daeuniverse（覆盖 feeds 中的 dae / honk）"
-
-rm -rf feeds/luci/applications/luci-app-dae
-rm -rf feeds/luci/applications/luci-app-honk
-
-clone https://github.com/QiuSimons/luci-app-daeuniverse.git "$PKG_DIR/daeuniverse" "" --depth=1
-
-# ------------------------------------------------------------------
-# luci-app-daeuniverse 仓库把 honk/dae 作为子目录嵌套在仓库内，
-# buildroot 只扫 package/<feed>/<pkg>/Makefile 三层深度，
-# package/custom/daeuniverse/honk 已是四层，扫不到。
-# 把子包提升到 package/custom 顶层，保持根 Makefile 留在 daeuniverse/。
-# ------------------------------------------------------------------
-for sub in honk dae; do
-  if [ -d "$PKG_DIR/daeuniverse/$sub" ] && [ -f "$PKG_DIR/daeuniverse/$sub/Makefile" ]; then
-    rm -rf "$PKG_DIR/$sub"
-    mv "$PKG_DIR/daeuniverse/$sub" "$PKG_DIR/$sub"
-    log "  ⇪ 已提升子包: daeuniverse/$sub -> $sub"
-  fi
+# daeuniverse 家族三件套专项兜底（luci-app + 两个核心二进制包）
+DAEU_FAMILY=(luci-app-daeuniverse dae honk)
+FAM_MISS=()
+for r in "${DAEU_FAMILY[@]}"; do
+  grep -qx "Package: $r" "$PKGINFO" || FAM_MISS+=("$r")
 done
-
-# ------------------------------------------------------------------
-# 预放 honk-core.bin：--if-needed 检测到已有产物会直接复用，
-# 跳过 zig/bpf-linker/cargo 工具链校验和源码编译
-# ------------------------------------------------------------------
-HONK_DIR="$PKG_DIR/honk"
-HONK_OUT="$HONK_DIR/files/honk-core.bin"
-
-if [ -s "$HONK_OUT" ]; then
-  log "  ↷ honk-core.bin 已存在，跳过预放"
-else
-  group "预放 honk-core.bin（免 zig 工具链）"
-  curl -fsSL --retry 3 -o /tmp/honk-core.tar.gz \
-    "https://github.com/daeuniverse/honk/releases/download/v0.1.0-beta.2/honk-core-v0.1.0-beta.2-aarch64-unknown-linux-musl-stock-native-api.tar.gz"
-  echo "bef60542db1d29fa87ad3b5300d0960a1bd173b7ba1121b423b27985a202eb2c  /tmp/honk-core.tar.gz" | sha256sum -c -
-
-  rm -rf /tmp/honkpkg && mkdir -p /tmp/honkpkg
-  tar -xzf /tmp/honk-core.tar.gz -C /tmp/honkpkg
-
-  core="$(find /tmp/honkpkg -type f -name honk-core -print -quit)"
-  [ -n "$core" ] || die "tarball 内未找到 honk-core，release 结构可能已变"
-
-  mkdir -p "$HONK_DIR/files"
-  cp "$core" "$HONK_OUT"
-  log "  ✅ 已预放 honk-core.bin ($(du -h "$HONK_OUT" | cut -f1))"
-  endgroup
+if (( ${#FAM_MISS[@]} > 0 )); then
+  for m in "${FAM_MISS[@]}"; do
+    echo "::error::daeuniverse 家族包 $m 未进索引（检查目录名 / Makefile 位置 / 子包提升）"
+  done
+  exit 1
 fi
-
-# ------------------------------------------------------------------
-# PKG_HASH 大写 SKIP 占位改为小写 skip（scripts/download.pl 只识别小写）。
-# 大写 SKIP 会触发 "Cannot find appropriate hash command ..."。
-# 只匹配纯占位行，不会误伤真实哈希。
-# 扫 daeuniverse / honk / dae 三个目录（honk/dae 已提升到顶层）。
-# ------------------------------------------------------------------
-if [ -d "$PKG_DIR/daeuniverse" ]; then
-  hash_patched=0
-  while IFS= read -r -d '' mkfile; do
-    if grep -qE '^[[:space:]]*PKG_(HASH|MIRROR_HASH)[[:space:]]*:?=[[:space:]]*SKIP[[:space:]]*$' "$mkfile"; then
-      sed -i -E 's/^([[:space:]]*PKG_(HASH|MIRROR_HASH)[[:space:]]*:?=[[:space:]]*)SKIP[[:space:]]*$/\1skip/' "$mkfile"
-      log "  ✏ 修正 $(basename "$(dirname "$mkfile")")/Makefile：PKG_*HASH SKIP → skip"
-      hash_patched=$((hash_patched + 1))
-    fi
-  done < <(find "$PKG_DIR/daeuniverse" "$PKG_DIR/honk" "$PKG_DIR/dae" -type f -name Makefile -print0)
-  log "  ✅ Makefile 哈希占位修正: ${hash_patched} 处"
-fi
-
+log "  ✅ daeuniverse 家族包就绪: ${DAEU_FAMILY[*]}"
 endgroup
-
-# OpenClash update to latest version
-rm -rf feeds/luci/applications/luci-app-openclash
-git clone --depth=1 -b dev https://github.com/vernesong/OpenClash.git feeds/luci/applications/luci-app-openclash
 
 # ================================================================
 # 输出 GitHub Step Summary，Actions 页面直接看结果
@@ -287,6 +311,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo "| 启用插件 | ${ENABLED_COUNT} / ${#PKG_LIST[@]} |"
     echo "| 索引缺失 | ${INDEX_MISS[*]:-无} |"
     echo "| 必装校验 | ✅ 通过（${CRITICAL_PKGS[*]}） |"
+    echo "| daeuniverse 家族 | ✅ 就绪（${DAEU_FAMILY[*]}） |"
     echo "| 耗时 | $(( $(date +%s) - SCRIPT_START ))s |"
   } >> "$GITHUB_STEP_SUMMARY"
 fi
